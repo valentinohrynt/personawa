@@ -1,0 +1,35 @@
+# Dependencies & build output
+node_modules/
+dist/
+build/
+.turbo/
+*.tsbuildinfo
+
+# Secrets & local environment
+.env
+.env.local
+.env.*.local
+**/.env.local
+
+# Local data, dumps & runtime storage
+backups/
+storages/
+**/storages/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.dump
+
+# Logs & test artifacts
+*.log
+playwright-report/
+test-results/
+coverage/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/settings.json

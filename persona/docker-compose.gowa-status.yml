@@ -1,0 +1,6 @@
+services:
+  gowa:
+    image: persona-gowa:9.8.0-status-sync
+    build:
+      context: .
+      dockerfile: infrastructure/docker/gowa.Dockerfile

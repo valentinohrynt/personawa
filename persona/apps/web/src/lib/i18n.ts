@@ -1,0 +1,46 @@
+const dict = {
+  en: {
+    overview: 'Overview',
+    whatsapp: 'WhatsApp',
+    status: 'Status',
+    tools: 'WA Tools',
+    contacts: 'Contacts',
+    conversations: 'Chats',
+    personality: 'Personality Studio',
+    relationships: 'Relationships',
+    memories: 'Memory Explorer',
+    datasets: 'Training Dataset',
+    playground: 'AI Playground',
+    evaluation: 'Evaluation',
+    providers: 'AI Providers',
+    queues: 'Queues',
+    settings: 'System Settings',
+    emergencyStop: 'Emergency Stop',
+    resumeAi: 'Resume AI',
+    logout: 'Sign Out',
+  },
+  id: {
+    overview: 'Ringkasan',
+    whatsapp: 'Koneksi WhatsApp',
+    status: 'Status',
+    tools: 'Alat WA',
+    contacts: 'Kontak',
+    conversations: 'Chat',
+    personality: 'Studio Kepribadian',
+    relationships: 'Profil Relasi',
+    memories: 'Penjelajah Memori',
+    datasets: 'Dataset Latih',
+    playground: 'Playground AI',
+    evaluation: 'Evaluasi',
+    providers: 'Penyedia AI',
+    queues: 'Antrean Tugas',
+    settings: 'Pengaturan Sistem',
+    emergencyStop: 'Hentikan Darurat',
+    resumeAi: 'Aktifkan AI',
+    logout: 'Keluar',
+  },
+} as const;
+
+export function useT(lang: 'en' | 'id') {
+  return dict[lang];
+}

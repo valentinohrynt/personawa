@@ -1,0 +1,129 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-persona}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-persona}
+      POSTGRES_DB: ${POSTGRES_DB:-persona}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-persona}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: 384M
+    networks: [internal]
+
+  redis:
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:-redis_change_me}", "--appendonly", "yes"]
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD:-redis_change_me}", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+    networks: [internal]
+
+  gowa:
+    image: ${GOWA_IMAGE:-aldinokemal2104/go-whatsapp-web-multidevice:v9.8.0}
+    restart: unless-stopped
+    command: ["rest"]
+    dns: [8.8.8.8, 1.1.1.1]
+    environment:
+      APP_BASIC_AUTH: ${GOWA_BASIC_AUTH_USER:-gowa}:${GOWA_BASIC_AUTH_PASS:-gowa_change_me}
+      WHATSAPP_WEBHOOK: ${GOWA_WEBHOOK_URL:-http://api:3100/api/webhooks/gowa}
+      WHATSAPP_WEBHOOK_SECRET: ${GOWA_WEBHOOK_SECRET:-replace-with-gowa-webhook-secret}
+      WHATSAPP_WEBHOOK_EVENTS: message,message.edited,message.revoked,message.ack
+      WHATSAPP_FULL_HISTORY_SYNC: ${WHATSAPP_FULL_HISTORY_SYNC:-true}
+      WHATSAPP_FULL_HISTORY_DAYS: ${WHATSAPP_FULL_HISTORY_DAYS:-365}
+      WHATSAPP_AUTO_MARK_READ: ${WHATSAPP_AUTO_MARK_READ:-true}
+      WHATSAPP_AUTO_DOWNLOAD_MEDIA: ${WHATSAPP_AUTO_DOWNLOAD_MEDIA:-true}
+      WHATSAPP_IGNORE_STATUS_MEDIA: ${WHATSAPP_IGNORE_STATUS_MEDIA:-false}
+      WHATSAPP_AUTO_REJECT_CALL: ${WHATSAPP_AUTO_REJECT_CALL:-false}
+      WHATSAPP_PRESENCE_ON_CONNECT: ${WHATSAPP_PRESENCE_ON_CONNECT:-available}
+      WHATSAPP_PRESENCE_PULSE_ENABLED: ${WHATSAPP_PRESENCE_PULSE_ENABLED:-false}
+      WHATSAPP_WEBHOOK_INCLUDE_OUTGOING: "true"
+    volumes:
+      - gowa_storages:/app/storages
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+    networks: [internal]
+
+  api:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/api.Dockerfile
+    restart: unless-stopped
+    dns: [8.8.8.8, 1.1.1.1]
+    env_file: [.env]
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    deploy:
+      resources:
+        limits:
+          memory: 384M
+    networks: [internal]
+
+  worker:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/worker.Dockerfile
+    restart: unless-stopped
+    dns: [8.8.8.8, 1.1.1.1]
+    env_file: [.env]
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    deploy:
+      resources:
+        limits:
+          memory: 384M
+    networks: [internal]
+
+  web:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/web.Dockerfile
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${WEB_PORT:-8080}:80"
+    depends_on:
+      - api
+    deploy:
+      resources:
+        limits:
+          memory: 64M
+    networks: [internal]
+
+  cloudflared:
+    image: cloudflare/cloudflared:2025.2.1
+    profiles: ["tunnel"]
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run --token ${CLOUDFLARE_TUNNEL_TOKEN}
+    depends_on:
+      - web
+    networks: [internal]
+
+volumes:
+  pgdata:
+  redisdata:
+  gowa_storages:
+
+networks:
+  internal:
+    driver: bridge

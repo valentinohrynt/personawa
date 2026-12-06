@@ -1,0 +1,27 @@
+services:
+  postgres-test:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_USER: persona
+      POSTGRES_PASSWORD: persona
+      POSTGRES_DB: persona
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U persona -d persona"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  integration-tests:
+    image: node:22-alpine
+    working_dir: /workspace
+    environment:
+      DATABASE_URL: postgresql://persona:persona@postgres-test:5432/persona
+    volumes:
+      - ./:/workspace
+    depends_on:
+      postgres-test:
+        condition: service_healthy
+    command: >-
+      sh -c "npm install -g pnpm >/dev/null
+      && pnpm install --no-frozen-lockfile --config.dangerously-allow-all-builds=true >/dev/null
+      && pnpm db:migrate
+      && pnpm test:integration -- --reporter=dot"

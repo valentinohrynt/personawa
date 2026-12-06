@@ -1,0 +1,9 @@
+# Optional Cloudflare Tunnel configuration (zero-trust remote access)
+# Protect the dashboard with Cloudflare Access in your Zero Trust dashboard.
+tunnel: <YOUR_TUNNEL_UUID>
+credentials-file: /etc/cloudflared/credentials.json
+
+ingress:
+  - hostname: persona.example.com
+    service: http://web:80
+  - service: http_status:404

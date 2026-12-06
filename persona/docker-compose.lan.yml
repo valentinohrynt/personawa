@@ -1,0 +1,4 @@
+services:
+  web:
+    ports:
+      - "${PERSONA_LAN_IP:?Set the computer Wi-Fi IPv4 address}:${WEB_PORT:-8080}:80"

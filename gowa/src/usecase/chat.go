@@ -1,0 +1,718 @@
+package usecase
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/config"
+	domainChat "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/chat"
+	domainChatStorage "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/chatstorage"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/infrastructure/whatsapp"
+	pkgError "github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/error"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/utils"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/validations"
+	"github.com/sirupsen/logrus"
+	"go.mau.fi/whatsmeow/appstate"
+	"go.mau.fi/whatsmeow/proto/waCommon"
+	"go.mau.fi/whatsmeow/store"
+	"go.mau.fi/whatsmeow/types"
+	"google.golang.org/protobuf/proto"
+)
+
+type serviceChat struct {
+	chatStorageRepo domainChatStorage.IChatStorageRepository
+}
+
+func NewChatService(chatStorageRepo domainChatStorage.IChatStorageRepository) domainChat.IChatUsecase {
+	return &serviceChat{
+		chatStorageRepo: chatStorageRepo,
+	}
+}
+
+func (service serviceChat) ListChats(ctx context.Context, request domainChat.ListChatsRequest) (response domainChat.ListChatsResponse, err error) {
+	if err = validations.ValidateListChats(ctx, &request); err != nil {
+		return response, err
+	}
+
+	// An empty device filter would list every device's chats.
+	deviceID := storageDeviceID(ctx)
+	if deviceID == "" {
+		return response, fmt.Errorf("device identification required")
+	}
+
+	client := whatsapp.ClientFromContext(ctx)
+	chatDisplayNameResolver := whatsapp.NewChatDisplayNameResolver(ctx, client)
+
+	// Create filter from request
+	filter := &domainChatStorage.ChatFilter{
+		DeviceID:   deviceID,
+		Limit:      request.Limit,
+		Offset:     request.Offset,
+		SearchName: request.Search,
+		HasMedia:   request.HasMedia,
+		IsArchived: request.Archived,
+	}
+
+	if request.Search != "" && client != nil && client.Store != nil && client.Store.Contacts != nil {
+		names, err := service.chatStorageRepo.GetPrivateChatNames(deviceID)
+		if err != nil {
+			return response, err
+		}
+		filter.ContactNames = chatDisplayNameResolver.SearchNames(ctx, names)
+	}
+
+	// Get chats from storage
+	chats, err := service.chatStorageRepo.GetChats(filter)
+	if err != nil {
+		logrus.WithError(err).Error("Failed to get chats from storage")
+		return response, err
+	}
+
+	// Get total count for pagination (with same filters for accuracy)
+	totalCount, err := service.chatStorageRepo.GetFilteredChatCount(filter)
+	if err != nil {
+		logrus.WithError(err).Error("Failed to get total chat count")
+		// Continue with partial data
+		totalCount = 0
+	}
+
+	// Convert entities to domain objects
+	chatInfos := make([]domainChat.ChatInfo, 0, len(chats))
+	for _, chat := range chats {
+		chatInfo := domainChat.ChatInfo{
+			JID:                 chat.JID,
+			Name:                chatDisplayNameResolver.Resolve(ctx, chat.JID, chat.Name),
+			LastMessageTime:     formatTimestamp(chat.LastMessageTime),
+			EphemeralExpiration: chat.EphemeralExpiration,
+			CreatedAt:           formatTimestamp(chat.CreatedAt),
+			UpdatedAt:           formatTimestamp(chat.UpdatedAt),
+			Archived:            chat.Archived,
+		}
+		chatInfos = append(chatInfos, chatInfo)
+	}
+
+	// Create pagination response
+	pagination := domainChat.PaginationResponse{
+		Limit:  request.Limit,
+		Offset: request.Offset,
+		Total:  int(totalCount),
+	}
+
+	response.Data = chatInfos
+	response.Pagination = pagination
+
+	logrus.WithFields(logrus.Fields{
+		"total_chats": len(chatInfos),
+		"limit":       request.Limit,
+		"offset":      request.Offset,
+	}).Info("Listed chats successfully")
+
+	return response, nil
+}
+
+func (service serviceChat) GetChatMessages(ctx context.Context, request domainChat.GetChatMessagesRequest) (response domainChat.GetChatMessagesResponse, err error) {
+	if err = validations.ValidateGetChatMessages(ctx, &request); err != nil {
+		return response, err
+	}
+
+	deviceID := deviceIDFromContext(ctx)
+	if deviceID == "" {
+		return response, fmt.Errorf("device identification required")
+	}
+
+	client := whatsapp.ClientFromContext(ctx)
+	chatDisplayNameResolver := whatsapp.NewChatDisplayNameResolver(ctx, client)
+
+	chat, err := service.chatStorageRepo.GetChatByDevice(deviceID, request.ChatJID)
+	if err != nil {
+		logrus.WithError(err).WithField("chat_jid", request.ChatJID).Error("Failed to get chat info")
+		return response, err
+	}
+	if chat == nil {
+		// The chat row has not been persisted for this device yet — e.g. a
+		// conversation that has only just started, or messages received
+		// before the chat record was upserted. Returning an error here makes
+		// the endpoint respond with HTTP 500 for what is really an empty
+		// chat, so callers that poll a not-yet-stored conversation get a
+		// hard failure instead of an empty list. Treat it as "no messages
+		// yet" and return a valid empty response instead.
+		response.Data = make([]domainChat.MessageInfo, 0)
+		response.Pagination = domainChat.PaginationResponse{
+			Limit:  request.Limit,
+			Offset: request.Offset,
+			Total:  0,
+		}
+		response.ChatInfo = domainChat.ChatInfo{
+			JID:  request.ChatJID,
+			Name: chatDisplayNameResolver.Resolve(ctx, request.ChatJID, ""),
+		}
+		return response, nil
+	}
+
+	// Create message filter from request
+	filter := &domainChatStorage.MessageFilter{
+		ChatJID:   request.ChatJID,
+		Limit:     request.Limit,
+		Offset:    request.Offset,
+		MediaOnly: request.MediaOnly,
+		IsFromMe:  request.IsFromMe,
+	}
+
+	// Parse time filters if provided
+	if request.StartTime != nil && *request.StartTime != "" {
+		startTime, err := time.Parse(time.RFC3339, *request.StartTime)
+		if err != nil {
+			return response, fmt.Errorf("invalid start_time format: %v", err)
+		}
+		filter.StartTime = &startTime
+	}
+
+	if request.EndTime != nil && *request.EndTime != "" {
+		endTime, err := time.Parse(time.RFC3339, *request.EndTime)
+		if err != nil {
+			return response, fmt.Errorf("invalid end_time format: %v", err)
+		}
+		filter.EndTime = &endTime
+	}
+
+	// Get messages from storage
+	var messages []*domainChatStorage.Message
+	if request.Search != "" {
+		// Use search functionality if search query is provided
+		messages, err = service.chatStorageRepo.SearchMessages(deviceID, request.ChatJID, request.Search, request.Limit)
+		if err != nil {
+			logrus.WithError(err).WithField("chat_jid", request.ChatJID).Error("Failed to search messages")
+			return response, err
+		}
+	} else {
+		// Use regular filter with device_id for data isolation
+		filter.DeviceID = deviceID
+		messages, err = service.chatStorageRepo.GetMessages(filter)
+		if err != nil {
+			logrus.WithError(err).WithField("chat_jid", request.ChatJID).Error("Failed to get messages")
+			return response, err
+		}
+	}
+
+	// Get total message count for pagination
+	totalCount, err := service.chatStorageRepo.GetChatMessageCountByDevice(deviceID, request.ChatJID)
+	if err != nil {
+		logrus.WithError(err).WithField("chat_jid", request.ChatJID).Error("Failed to get message count")
+		// Continue with partial data
+		totalCount = 0
+	}
+
+	// Convert entities to domain objects
+	deviceDisplayName := ""
+	if instance, ok := whatsapp.DeviceFromContext(ctx); ok && instance != nil {
+		deviceDisplayName = instance.DisplayName()
+	}
+	senderDisplayNameCache := whatsapp.NewSenderDisplayNameCache(
+		whatsapp.NewSenderDisplayNameResolver(client, deviceDisplayName),
+	)
+
+	messageInfos := make([]domainChat.MessageInfo, 0, len(messages))
+	for _, message := range messages {
+		messageInfo := domainChat.MessageInfo{
+			ID:                message.ID,
+			ChatJID:           message.ChatJID,
+			SenderJID:         message.Sender,
+			SenderDisplayName: senderDisplayNameCache.Resolve(ctx, message.Sender, message.IsFromMe, ""),
+			Content:           message.Content,
+			Timestamp:         formatTimestamp(message.Timestamp),
+			IsFromMe:          message.IsFromMe,
+			MediaType:         message.MediaType,
+			CallMetadata:      message.CallMetadata,
+			ContextMetadata:   message.ContextMetadata,
+			ReferralMetadata:  message.ReferralMetadata,
+			Filename:          message.Filename,
+			URL:               message.URL,
+			FileLength:        message.FileLength,
+			CreatedAt:         formatTimestamp(message.CreatedAt),
+			UpdatedAt:         formatTimestamp(message.UpdatedAt),
+		}
+		if len(message.Reactions) > 0 {
+			messageInfo.Reactions = make([]domainChat.ReactionInfo, 0, len(message.Reactions))
+			for _, reaction := range message.Reactions {
+				messageInfo.Reactions = append(messageInfo.Reactions, domainChat.ReactionInfo{
+					Emoji:             reaction.Emoji,
+					SenderJID:         reaction.ReactorJID,
+					SenderDisplayName: senderDisplayNameCache.Resolve(ctx, reaction.ReactorJID, reaction.IsFromMe, ""),
+					IsFromMe:          reaction.IsFromMe,
+					Timestamp:         formatTimestamp(reaction.Timestamp),
+				})
+			}
+		}
+		messageInfos = append(messageInfos, messageInfo)
+	}
+
+	// Create chat info for response
+	chatInfo := domainChat.ChatInfo{
+		JID:                 chat.JID,
+		Name:                chatDisplayNameResolver.Resolve(ctx, chat.JID, chat.Name),
+		LastMessageTime:     formatTimestamp(chat.LastMessageTime),
+		EphemeralExpiration: chat.EphemeralExpiration,
+		CreatedAt:           formatTimestamp(chat.CreatedAt),
+		UpdatedAt:           formatTimestamp(chat.UpdatedAt),
+		Archived:            chat.Archived,
+	}
+
+	// Create pagination response
+	pagination := domainChat.PaginationResponse{
+		Limit:  request.Limit,
+		Offset: request.Offset,
+		Total:  int(totalCount),
+	}
+
+	response.Data = messageInfos
+	response.Pagination = pagination
+	response.ChatInfo = chatInfo
+
+	logrus.WithFields(logrus.Fields{
+		"chat_jid":       request.ChatJID,
+		"total_messages": len(messageInfos),
+		"limit":          request.Limit,
+		"offset":         request.Offset,
+	}).Info("Retrieved chat messages successfully")
+
+	return response, nil
+}
+
+// storageDeviceID returns the identity chat storage files this request's rows
+// under: the device in the context, or, for a caller that carries no device
+// (the single-device fallback of ClientFromContext), the account of the client
+// that fallback selects. It returns "" when neither is known; callers must then
+// refuse a read rather than run it without a device filter.
+func storageDeviceID(ctx context.Context) string {
+	if deviceID := deviceIDFromContext(ctx); deviceID != "" {
+		return deviceID
+	}
+	if client := whatsapp.ClientFromContext(ctx); client != nil && client.Store != nil && client.Store.ID != nil {
+		return client.Store.ID.ToNonAD().String()
+	}
+	return ""
+}
+
+// chatKeys orders the keys a request's stored chat is looked up under. A chat saved
+// under @lid keeps that key, and sending creates the phone row without its timer, so
+// an @lid request reads its own row first. Any other spelling reads the JID WhatsApp
+// registered first, since a row under the typed spelling is stale.
+func chatKeys(requested string, resolved types.JID) []string {
+	if strings.HasSuffix(requested, "@"+types.HiddenUserServer) {
+		return []string{requested, resolved.String()}
+	}
+	return []string{resolved.String(), requested}
+}
+
+// storedChat returns the device's chat under the first key that has one. A failed
+// read ends the lookup, since a later key's row is the stale one.
+func storedChat(repo domainChatStorage.IChatStorageRepository, deviceID string, keys ...string) *domainChatStorage.Chat {
+	for _, key := range keys {
+		chat, err := repo.GetChatByDevice(deviceID, key)
+		if err != nil {
+			return nil
+		}
+		if chat != nil {
+			return chat
+		}
+	}
+	return nil
+}
+
+func deviceIDFromContext(ctx context.Context) string {
+	if inst, ok := whatsapp.DeviceFromContext(ctx); ok && inst != nil {
+		if jid := inst.JID(); jid != "" {
+			return jid
+		}
+		return inst.ID()
+	}
+	return ""
+}
+
+func (service serviceChat) PinChat(ctx context.Context, request domainChat.PinChatRequest) (response domainChat.PinChatResponse, err error) {
+	if err = validations.ValidatePinChat(ctx, &request); err != nil {
+		return response, err
+	}
+
+	client := whatsapp.ClientFromContext(ctx)
+	if client == nil {
+		return response, pkgError.ErrWaCLI
+	}
+
+	// Validate JID and ensure connection
+	targetJID, err := utils.ValidateJidWithLogin(client, request.ChatJID)
+	if err != nil {
+		return response, err
+	}
+
+	// Build pin patch using whatsmeow's BuildPin
+	patchInfo := appstate.BuildPin(targetJID, request.Pinned)
+
+	// Send app state update
+	if err = client.SendAppState(ctx, patchInfo); err != nil {
+		logrus.WithError(err).WithFields(logrus.Fields{
+			"chat_jid": request.ChatJID,
+			"pinned":   request.Pinned,
+		}).Error("Failed to send pin chat app state")
+		return response, err
+	}
+
+	// Build response
+	response.Status = "success"
+	response.ChatJID = request.ChatJID
+	response.Pinned = request.Pinned
+
+	if request.Pinned {
+		response.Message = "Chat pinned successfully"
+	} else {
+		response.Message = "Chat unpinned successfully"
+	}
+
+	logrus.WithFields(logrus.Fields{
+		"chat_jid": request.ChatJID,
+		"pinned":   request.Pinned,
+	}).Info("Chat pin operation completed successfully")
+
+	return response, nil
+}
+
+func (service serviceChat) SetDisappearingTimer(ctx context.Context, request domainChat.SetDisappearingTimerRequest) (response domainChat.SetDisappearingTimerResponse, err error) {
+	if err = validations.ValidateSetDisappearingTimer(ctx, &request); err != nil {
+		return response, err
+	}
+
+	client := whatsapp.ClientFromContext(ctx)
+	if client == nil {
+		return response, pkgError.ErrWaCLI
+	}
+
+	// Validate JID and ensure connection
+	targetJID, err := utils.ValidateJidWithLogin(client, request.ChatJID)
+	if err != nil {
+		return response, err
+	}
+
+	// Set disappearing timer using whatsmeow
+	if err = client.SetDisappearingTimer(ctx, targetJID, time.Duration(request.TimerSeconds)*time.Second, time.Now()); err != nil {
+		logrus.WithError(err).WithFields(logrus.Fields{
+			"chat_jid":      request.ChatJID,
+			"timer_seconds": request.TimerSeconds,
+		}).Error("Failed to set disappearing timer")
+		return response, err
+	}
+
+	// Update local storage immediately for consistency
+	if existingChat := storedChat(service.chatStorageRepo, deviceIDFromContext(ctx), chatKeys(request.ChatJID, targetJID)...); existingChat != nil {
+		existingChat.EphemeralExpiration = request.TimerSeconds
+		_ = service.chatStorageRepo.StoreChat(existingChat)
+	}
+
+	// Build response
+	response.Status = "success"
+	response.ChatJID = request.ChatJID
+	response.TimerSeconds = request.TimerSeconds
+
+	if request.TimerSeconds == 0 {
+		response.Message = "Disappearing messages disabled"
+	} else {
+		response.Message = fmt.Sprintf("Disappearing messages set to %d seconds", request.TimerSeconds)
+	}
+
+	logrus.WithFields(logrus.Fields{
+		"chat_jid":      request.ChatJID,
+		"timer_seconds": request.TimerSeconds,
+	}).Info("Disappearing timer set successfully")
+
+	return response, nil
+}
+
+func (service serviceChat) ArchiveChat(ctx context.Context, request domainChat.ArchiveChatRequest) (response domainChat.ArchiveChatResponse, err error) {
+	if err = validations.ValidateArchiveChat(ctx, &request); err != nil {
+		return response, err
+	}
+
+	client := whatsapp.ClientFromContext(ctx)
+	if client == nil {
+		return response, pkgError.ErrWaCLI
+	}
+
+	// Validate JID and ensure connection
+	targetJID, err := utils.ValidateJidWithLogin(client, request.ChatJID)
+	if err != nil {
+		return response, err
+	}
+
+	// Build archive patch using whatsmeow's BuildArchive
+	patchInfo := appstate.BuildArchive(targetJID, request.Archived, time.Now(), nil)
+
+	// Send app state update
+	if err = client.SendAppState(ctx, patchInfo); err != nil {
+		logrus.WithError(err).WithFields(logrus.Fields{
+			"chat_jid": request.ChatJID,
+			"archived": request.Archived,
+		}).Error("Failed to send archive chat app state")
+		return response, err
+	}
+
+	// Build response
+	response.Status = "success"
+	response.ChatJID = request.ChatJID
+	response.Archived = request.Archived
+
+	if request.Archived {
+		response.Message = "Chat archived successfully"
+	} else {
+		response.Message = "Chat unarchived successfully"
+	}
+
+	// Update local storage immediately for consistency
+	if existingChat := storedChat(service.chatStorageRepo, deviceIDFromContext(ctx), chatKeys(request.ChatJID, targetJID)...); existingChat != nil {
+		existingChat.Archived = request.Archived
+		_ = service.chatStorageRepo.StoreChat(existingChat)
+	}
+
+	logrus.WithFields(logrus.Fields{
+		"chat_jid": request.ChatJID,
+		"archived": request.Archived,
+	}).Info("Chat archive operation completed successfully")
+
+	return response, nil
+}
+
+// MarkChatAsRead marks a chat as read or unread through an app state patch,
+// like "Mark as read" and "Mark as unread" in WhatsApp. It sends no read
+// receipts.
+func (service serviceChat) MarkChatAsRead(ctx context.Context, request domainChat.MarkChatAsReadRequest) (response domainChat.MarkChatAsReadResponse, err error) {
+	if err = validations.ValidateMarkChatAsRead(ctx, &request); err != nil {
+		return response, err
+	}
+
+	client := whatsapp.ClientFromContext(ctx)
+	if client == nil {
+		return response, pkgError.ErrWaCLI
+	}
+
+	// Validate JID and ensure connection
+	targetJID, err := utils.ValidateJidWithLogin(client, request.ChatJID)
+	if err != nil {
+		return response, err
+	}
+
+	read := *request.Read
+
+	var lids store.LIDStore
+	if client.Store != nil {
+		lids = client.Store.LIDs
+	}
+	if err = service.sendMarkChatAsRead(ctx, lids, client.SendAppState, request.ChatJID, targetJID, read); err != nil {
+		return response, err
+	}
+
+	// Build response
+	response.Status = "success"
+	response.ChatJID = request.ChatJID
+	response.Read = read
+
+	if read {
+		response.Message = "Chat marked as read successfully"
+	} else {
+		response.Message = "Chat marked as unread successfully"
+	}
+
+	logrus.WithFields(logrus.Fields{
+		"chat_jid": request.ChatJID,
+		"read":     read,
+	}).Info("Chat read state operation completed successfully")
+
+	return response, nil
+}
+
+// appStateSender sends an app state patch; it is client.SendAppState outside
+// tests.
+type appStateSender func(context.Context, appstate.PatchInfo) error
+
+// sendMarkChatAsRead builds the read or unread patch for a chat and sends it.
+// Nothing is sent when the chat's LID mapping or its last stored message cannot
+// be looked up, since an incomplete lookup could name an older message as the end
+// of the range.
+func (service serviceChat) sendMarkChatAsRead(ctx context.Context, lids store.LIDStore, send appStateSender, requested string, target types.JID, read bool) error {
+	// The message range names the newest message the flag applies to. Without
+	// a stored message, BuildMarkChatAsRead falls back to the current time.
+	// Rows of the same chat can sit under its phone JID and its LID.
+	target = target.ToNonAD()
+	keys := chatKeys(requested, target)
+	if parsed := utils.FormatJID(requested); !parsed.IsEmpty() {
+		keys = append(keys, parsed.String())
+	}
+	other, err := counterpartJID(ctx, lids, target)
+	if err != nil {
+		logrus.WithError(err).WithField("chat_jid", requested).Error("Failed to look up the chat's LID mapping")
+		return err
+	}
+	if !other.IsEmpty() {
+		keys = append(keys, other.String())
+	}
+	lastTimestamp, lastKey, err := service.lastMessageKey(ctx, storageDeviceID(ctx), target, keys...)
+	if err != nil {
+		logrus.WithError(err).WithField("chat_jid", requested).Error("Failed to look up the last stored message")
+		return err
+	}
+	patchInfo := appstate.BuildMarkChatAsRead(target, read, lastTimestamp, lastKey)
+
+	if err = send(ctx, patchInfo); err != nil {
+		logrus.WithError(err).WithFields(logrus.Fields{
+			"chat_jid": requested,
+			"read":     read,
+		}).Error("Failed to send mark chat as read app state")
+		return err
+	}
+	return nil
+}
+
+// counterpartJID returns the other key a user chat can be stored under: the LID
+// of a phone JID, or the phone JID of a LID. Unlike utils.ResolvePhoneToLID and
+// utils.ResolveLIDToPhone it keeps a failed lookup apart from a missing
+// mapping: a chat that is not a user chat or has no mapping returns an empty
+// JID and no error, and a failed lookup returns the error.
+func counterpartJID(ctx context.Context, lids store.LIDStore, jid types.JID) (types.JID, error) {
+	if lids == nil {
+		return types.JID{}, nil
+	}
+	switch jid.Server {
+	case types.DefaultUserServer:
+		lid, err := lids.GetLIDForPN(ctx, jid)
+		if err != nil {
+			return types.JID{}, fmt.Errorf("look up LID for %s: %w", jid.String(), err)
+		}
+		return lid, nil
+	case types.HiddenUserServer:
+		phone, err := lids.GetPNForLID(ctx, jid)
+		if err != nil {
+			return types.JID{}, fmt.Errorf("look up phone number for %s: %w", jid.String(), err)
+		}
+		return phone, nil
+	default:
+		return types.JID{}, nil
+	}
+}
+
+// lastMessageKey returns the timestamp and key of the newest stored message of
+// a chat across all the keys it may be stored under. It returns a zero time and
+// a nil key when the device or the chat has no stored message.
+func (service serviceChat) lastMessageKey(ctx context.Context, deviceID string, target types.JID, keys ...string) (time.Time, *waCommon.MessageKey, error) {
+	if deviceID == "" || service.chatStorageRepo == nil {
+		return time.Time{}, nil, nil
+	}
+	newest, err := service.chatStorageRepo.GetNewestMessageAnchor(ctx, deviceID, keys...)
+	if err != nil {
+		return time.Time{}, nil, err
+	}
+	if newest == nil {
+		return time.Time{}, nil, nil
+	}
+
+	messageKey := &waCommon.MessageKey{
+		RemoteJID: proto.String(target.String()),
+		FromMe:    proto.Bool(newest.IsFromMe),
+		ID:        proto.String(newest.ID),
+	}
+	if !newest.IsFromMe && target.Server != types.DefaultUserServer && target.Server != types.HiddenUserServer && target.Server != types.MessengerServer {
+		participant := utils.FormatJID(newest.Sender)
+		// Legacy group rows can contain the group itself instead of the sender.
+		if participant.User == "" || !isUserSenderServer(participant.Server) {
+			return newest.Timestamp, nil, nil
+		}
+		messageKey.Participant = proto.String(participant.String())
+	}
+	return newest.Timestamp, messageKey, nil
+}
+
+// RequestChatHistory asks the phone for older messages of a chat (what
+// WhatsApp Web does when you scroll up / "load older messages"). It anchors
+// the request at the oldest message currently stored for that chat and sends
+// a HISTORY_SYNC_ON_DEMAND peer message via whatsmeow's
+// BuildHistorySyncRequest. The phone answers asynchronously with a
+// *events.HistorySync (ON_DEMAND), which the existing history-sync handler
+// persists into chat storage the same way it does for the initial bootstrap.
+func (service serviceChat) RequestChatHistory(ctx context.Context, request domainChat.RequestChatHistoryRequest) (response domainChat.RequestChatHistoryResponse, err error) {
+	if err = validations.ValidateRequestChatHistory(ctx, &request); err != nil {
+		return response, err
+	}
+
+	deviceID := deviceIDFromContext(ctx)
+	if deviceID == "" {
+		return response, fmt.Errorf("device identification required")
+	}
+
+	client := whatsapp.ClientFromContext(ctx)
+	if client == nil {
+		return response, pkgError.ErrWaCLI
+	}
+
+	// Resolve the anchor before touching the network: a chat with no stored
+	// messages has nothing for the phone to anchor an on-demand sync on, so
+	// fail fast on that instead of requiring a live connection first.
+	// Stored rows use the full JID, so normalize a bare or +-prefixed number offline.
+	lookupJID := request.ChatJID
+	if parsed, parseErr := utils.ParseJID(request.ChatJID); parseErr == nil {
+		lookupJID = parsed.String()
+	}
+	oldest, err := service.chatStorageRepo.GetOldestMessageByDevice(deviceID, lookupJID)
+	if err != nil {
+		logrus.WithError(err).WithField("chat_jid", request.ChatJID).Error("Failed to look up oldest stored message")
+		return response, err
+	}
+	if oldest == nil {
+		return response, pkgError.ValidationError("chat has no stored messages yet; nothing to anchor the history sync request on")
+	}
+
+	// Validate JID and ensure connection
+	targetJID, err := utils.ValidateJidWithLogin(client, request.ChatJID)
+	if err != nil {
+		return response, err
+	}
+
+	// BuildHistorySyncRequest reads only Chat, ID, IsFromMe and Timestamp.
+	anchor := &types.MessageInfo{
+		MessageSource: types.MessageSource{
+			Chat:     targetJID,
+			IsFromMe: oldest.IsFromMe,
+		},
+		ID:        oldest.ID,
+		Timestamp: oldest.Timestamp,
+	}
+
+	historyRequest := client.BuildHistorySyncRequest(anchor, request.Count)
+	if _, err = client.SendPeerMessage(ctx, historyRequest); err != nil {
+		logrus.WithError(err).WithFields(logrus.Fields{
+			"chat_jid": request.ChatJID,
+			"count":    request.Count,
+		}).Error("Failed to send on-demand history sync request")
+		return response, err
+	}
+
+	response.Status = "requested"
+	response.ChatJID = request.ChatJID
+	response.RequestedCount = request.Count
+	response.AnchorMessageID = oldest.ID
+	response.AnchorTimestamp = formatTimestamp(oldest.Timestamp)
+
+	logrus.WithFields(logrus.Fields{
+		"chat_jid":          request.ChatJID,
+		"requested_count":   request.Count,
+		"anchor_message_id": oldest.ID,
+	}).Info("Requested on-demand chat history successfully")
+
+	return response, nil
+}
+
+// formatTimestamp renders a response timestamp as RFC3339 in config.AppLocation.
+// A zero time keeps its UTC form instead of turning into a local-mean-time offset.
+func formatTimestamp(t time.Time) string {
+	if t.IsZero() {
+		return t.Format(time.RFC3339)
+	}
+	return t.In(config.AppLocation).Format(time.RFC3339)
+}

@@ -1,0 +1,31 @@
+{
+  "name": "persona",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Persona — Personal Adaptive AI WhatsApp Replica",
+  "packageManager": "pnpm@12.26.0",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "build": "pnpm -r --if-present build",
+    "typecheck": "pnpm -r --if-present typecheck",
+    "lint": "pnpm -r --if-present lint",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:regression": "vitest run tests/regression",
+    "test:integration": "vitest run tests/integration",
+    "test:e2e": "playwright test",
+    "db:migrate": "pnpm --filter @persona/database migrate",
+    "dev:api": "pnpm --filter @persona/api dev",
+    "dev:worker": "pnpm --filter @persona/worker dev",
+    "dev:web": "pnpm --filter @persona/web dev"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.52.0",
+    "@types/node": "^22.15.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.2"
+  }
+}

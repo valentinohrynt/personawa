@@ -1,0 +1,290 @@
+diff --git a/src/infrastructure/whatsapp/event_handler.go b/src/infrastructure/whatsapp/event_handler.go
+index 823dcea..5baefdb 100644
+--- a/src/infrastructure/whatsapp/event_handler.go
++++ b/src/infrastructure/whatsapp/event_handler.go
+@@ -52,6 +52,11 @@ func handler(ctx context.Context, instance *DeviceInstance, rawEvt any) {
+ 		handleReachoutTimelock(ctx, instance, evt)
+ 	case *events.Connected:
+ 		handleConnectionEvents(ctx, client, instance)
++		go func() {
++			replayCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
++			defer cancel()
++			recoverStatusHistory(replayCtx, chatStorageRepo, client)
++		}()
+ 		newsletterLiveUpdates.renewDevice(instance.ID())
+ 	case *events.PushNameSetting:
+ 		handleConnectionEvents(ctx, client, instance)
+diff --git a/src/infrastructure/whatsapp/history_sync.go b/src/infrastructure/whatsapp/history_sync.go
+index 327894e..826f0eb 100644
+--- a/src/infrastructure/whatsapp/history_sync.go
++++ b/src/infrastructure/whatsapp/history_sync.go
+@@ -53,6 +53,10 @@ func handleHistorySync(ctx context.Context, evt *events.HistorySync, chatStorage
+ 	if chatStorageRepo != nil {
+ 		if err := processHistorySync(ctx, evt.Data, chatStorageRepo, client); err != nil {
+ 			log.Errorf("Failed to process history sync to database: %v", err)
++		} else if evt.Data.GetSyncType() == waHistorySync.HistorySync_INITIAL_STATUS_V3 {
++			if err := os.WriteFile(fileName+".status-indexed", nil, 0600); err != nil {
++				log.Warnf("Could not record status history index: %v", err)
++			}
+ 		}
+ 	}
+ }
+@@ -66,7 +70,13 @@ func processHistorySync(ctx context.Context, data *waHistorySync.HistorySync, ch
+ 	syncType := data.GetSyncType()
+ 	log.Infof("Processing history sync type: %s", syncType.String())
+ 
++	if err := storeStatusHistory(ctx, data, chatStorageRepo, client); err != nil {
++		return err
++	}
++
+ 	switch syncType {
++	case waHistorySync.HistorySync_INITIAL_STATUS_V3:
++		return nil
+ 	case waHistorySync.HistorySync_INITIAL_BOOTSTRAP, waHistorySync.HistorySync_RECENT, waHistorySync.HistorySync_ON_DEMAND:
+ 		// Process conversation messages. ON_DEMAND is the phone's reply to a
+ 		// history sync request built with Client.BuildHistorySyncRequest (older
+diff --git a/src/infrastructure/whatsapp/status_history_index.go b/src/infrastructure/whatsapp/status_history_index.go
+new file mode 100644
+index 0000000..41097b1
+--- /dev/null
++++ b/src/infrastructure/whatsapp/status_history_index.go
+@@ -0,0 +1,153 @@
++package whatsapp
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"io"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/aldinokemal/go-whatsapp-web-multidevice/config"
++	domainChatStorage "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/chatstorage"
++	"github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/utils"
++	"go.mau.fi/whatsmeow"
++	"go.mau.fi/whatsmeow/proto/waHistorySync"
++	"go.mau.fi/whatsmeow/types"
++)
++
++var statusHistoryMu sync.Mutex
++
++// The phone sends status history separately from ordinary conversations.
++func storeStatusHistory(ctx context.Context, data *waHistorySync.HistorySync, repo domainChatStorage.IChatStorageRepository, client *whatsmeow.Client) error {
++	if repo == nil || client == nil || client.Store == nil || client.Store.ID == nil {
++		return nil
++	}
++	statusHistoryMu.Lock()
++	defer statusHistoryMu.Unlock()
++
++	chatJID := types.StatusBroadcastJID
++	deviceID := client.Store.ID.ToNonAD().String()
++	cutoff := time.Now().Add(-24 * time.Hour)
++	batch := make([]*domainChatStorage.Message, 0, len(data.GetStatusV3Messages()))
++	seen := make(map[string]bool)
++	var latest time.Time
++	for _, raw := range data.GetStatusV3Messages() {
++		if err := ctx.Err(); err != nil {
++			return err
++		}
++		key := raw.GetKey()
++		timestamp := time.Unix(int64(raw.GetMessageTimestamp()), 0)
++		id := key.GetID()
++		if id == "" || key.GetFromMe() || timestamp.Before(cutoff) || seen[id] {
++			continue
++		}
++		if remote := key.GetRemoteJID(); remote != "" && remote != chatJID.String() {
++			continue
++		}
++		event, err := client.ParseWebMessage(chatJID, raw)
++		if err != nil || event.Info.Sender.IsEmpty() {
++			continue
++		}
++		existing, err := repo.GetMessageByIDChatAndDevice(deviceID, chatJID.String(), id)
++		if err != nil {
++			return err
++		}
++		if existing != nil {
++			continue
++		}
++		content := utils.ExtractMessageTextFromProto(event.Message)
++		kind, filename, url, directPath, mediaKey, sha, encryptedSHA, length := utils.ExtractMediaInfo(event.Message)
++		if content == "" && kind == "" {
++			continue
++		}
++		sender := NormalizeJIDFromLID(ctx, event.Info.Sender, client).ToNonAD().String()
++		batch = append(batch, &domainChatStorage.Message{
++			ID: id, DeviceID: deviceID, ChatJID: chatJID.String(), Sender: sender,
++			Content: content, Timestamp: timestamp, MediaType: kind, Filename: filename,
++			URL: url, DirectPath: directPath, MediaKey: mediaKey, FileSHA256: sha,
++			FileEncSHA256: encryptedSHA, FileLength: length,
++			ContextMetadata: utils.ExtractContextMetadata(event.Message),
++		})
++		seen[id] = true
++		if timestamp.After(latest) {
++			latest = timestamp
++		}
++	}
++	if len(batch) == 0 {
++		return nil
++	}
++	chat, err := repo.GetChatByDevice(deviceID, chatJID.String())
++	if err != nil {
++		return err
++	}
++	if chat == nil {
++		chat = &domainChatStorage.Chat{DeviceID: deviceID, JID: chatJID.String(), Name: "Status"}
++	}
++	if latest.After(chat.LastMessageTime) {
++		chat.LastMessageTime = latest
++		if err := repo.StoreChat(chat); err != nil {
++			return err
++		}
++	}
++	if err := repo.StoreMessagesBatch(batch); err != nil {
++		return err
++	}
++	log.Infof("Indexed %d active statuses from WhatsApp history", len(batch))
++	return nil
++}
++
++// Earlier releases wrote these snapshots but never indexed their statuses.
++// Recover only recent snapshots belonging to this exact linked device.
++func recoverStatusHistory(ctx context.Context, repo domainChatStorage.IChatStorageRepository, client *whatsmeow.Client) {
++	if repo == nil || client == nil || client.Store == nil || client.Store.ID == nil {
++		return
++	}
++	entries, err := os.ReadDir(config.PathStorages)
++	if err != nil {
++		log.Warnf("Could not scan saved status history: %v", err)
++		return
++	}
++	device := "-" + client.Store.ID.String() + "-"
++	cutoff := time.Now().Add(-24 * time.Hour)
++	for _, entry := range entries {
++		name := entry.Name()
++		if ctx.Err() != nil {
++			return
++		}
++		if !entry.Type().IsRegular() || !strings.HasPrefix(name, "history-") ||
++			!strings.HasSuffix(name, "-INITIAL_STATUS_V3.json") || !strings.Contains(name, device) {
++			continue
++		}
++		info, err := entry.Info()
++		if err != nil || info.ModTime().Before(cutoff) {
++			continue
++		}
++		path := filepath.Join(config.PathStorages, name)
++		if _, err := os.Stat(path + ".status-indexed"); !os.IsNotExist(err) {
++			continue
++		}
++		if err := indexSavedStatusHistory(ctx, path, repo, client); err != nil {
++			log.Warnf("Could not index a saved status snapshot: %v", err)
++		}
++	}
++}
++
++func indexSavedStatusHistory(ctx context.Context, path string, repo domainChatStorage.IChatStorageRepository, client *whatsmeow.Client) error {
++	file, err := os.Open(path)
++	if err != nil {
++		return err
++	}
++	defer file.Close()
++	var data waHistorySync.HistorySync
++	if err := json.NewDecoder(io.LimitReader(file, 32<<20)).Decode(&data); err != nil {
++		return fmt.Errorf("decode status snapshot: %w", err)
++	}
++	if err := storeStatusHistory(ctx, &data, repo, client); err != nil {
++		return err
++	}
++	return os.WriteFile(path+".status-indexed", nil, 0600)
++}
+diff --git a/src/infrastructure/whatsapp/status_history_index_test.go b/src/infrastructure/whatsapp/status_history_index_test.go
+new file mode 100644
+index 0000000..7d0cea5
+--- /dev/null
++++ b/src/infrastructure/whatsapp/status_history_index_test.go
+@@ -0,0 +1,80 @@
++package whatsapp
++
++import (
++	"context"
++	"testing"
++	"time"
++
++	domainChatStorage "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/chatstorage"
++	"go.mau.fi/whatsmeow"
++	"go.mau.fi/whatsmeow/proto/waCommon"
++	"go.mau.fi/whatsmeow/proto/waE2E"
++	"go.mau.fi/whatsmeow/proto/waHistorySync"
++	"go.mau.fi/whatsmeow/proto/waWeb"
++	"go.mau.fi/whatsmeow/store"
++	"go.mau.fi/whatsmeow/types"
++	"google.golang.org/protobuf/proto"
++)
++
++type statusHistoryRepoStub struct {
++	domainChatStorage.IChatStorageRepository
++	chat  *domainChatStorage.Chat
++	batch []*domainChatStorage.Message
++}
++
++func (r *statusHistoryRepoStub) GetMessageByIDChatAndDevice(_, _, id string) (*domainChatStorage.Message, error) {
++	if id == "already-indexed" {
++		return &domainChatStorage.Message{ID: id}, nil
++	}
++	return nil, nil
++}
++
++func (r *statusHistoryRepoStub) GetChatByDevice(_, _ string) (*domainChatStorage.Chat, error) {
++	return r.chat, nil
++}
++
++func (r *statusHistoryRepoStub) StoreChat(chat *domainChatStorage.Chat) error {
++	r.chat = chat
++	return nil
++}
++
++func (r *statusHistoryRepoStub) StoreMessagesBatch(batch []*domainChatStorage.Message) error {
++	r.batch = batch
++	return nil
++}
++
++func TestStatusHistoryIndexesActiveIncomingMessages(t *testing.T) {
++	ctx := context.Background()
++	id, err := types.ParseJID("628000000001:12@s.whatsapp.net")
++	if err != nil {
++		t.Fatal(err)
++	}
++	client := &whatsmeow.Client{Store: &store.Device{ID: &id}}
++	now := time.Now()
++	item := func(id string, age time.Duration, fromMe bool) *waWeb.WebMessageInfo {
++		return &waWeb.WebMessageInfo{
++			Key: &waCommon.MessageKey{
++				ID: proto.String(id), RemoteJID: proto.String(types.StatusBroadcastJID.String()),
++				Participant: proto.String("628000000002@s.whatsapp.net"), FromMe: proto.Bool(fromMe),
++			},
++			MessageTimestamp: proto.Uint64(uint64(now.Add(-age).Unix())),
++			Message:          &waE2E.Message{Conversation: proto.String("status sample")},
++		}
++	}
++	repo := &statusHistoryRepoStub{}
++	data := &waHistorySync.HistorySync{
++		SyncType: waHistorySync.HistorySync_INITIAL_STATUS_V3.Enum(),
++		StatusV3Messages: []*waWeb.WebMessageInfo{
++			item("active", time.Hour, false), item("active", time.Hour, false),
++			item("old", 25*time.Hour, false), item("own", time.Hour, true), item("already-indexed", time.Hour, false),
++		},
++	}
++	if err := processHistorySync(ctx, data, repo, client); err != nil {
++		t.Fatal(err)
++	}
++	if len(repo.batch) != 1 || repo.batch[0].ID != "active" ||
++		repo.batch[0].Sender != "628000000002@s.whatsapp.net" || repo.batch[0].DeviceID != id.ToNonAD().String() ||
++		repo.chat == nil || repo.chat.JID != types.StatusBroadcastJID.String() {
++		t.Fatalf("unexpected status history result: %#v", repo.batch)
++	}
++}
