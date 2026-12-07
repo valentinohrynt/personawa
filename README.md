@@ -12,6 +12,14 @@ PersonaWA combines a personalized conversational AI engine with a WhatsApp Web g
 ![Redis](https://img.shields.io/badge/Redis-BullMQ-DC382D?style=flat-square&logo=redis&logoColor=white)
 ![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?style=flat-square&logo=docker&logoColor=white)
 
+## Third-party disclaimer
+
+> **GOWA is not my original work.** The WhatsApp gateway included in this repository, [Go WhatsApp Web MultiDevice (GOWA)](https://github.com/aldinokemal/go-whatsapp-web-multidevice), was originally created by [Aldino Kemal (@aldinokemal)](https://github.com/aldinokemal) and developed with its upstream contributors.
+>
+> PersonaWA integrates GOWA as its WhatsApp connectivity layer. I do not claim authorship or ownership of GOWA. My work concerns the Persona application and its integration with the gateway. All credit for the original GOWA project belongs to its creator and contributors.
+>
+> GOWA is distributed under the [MIT License](gowa/LICENCE.txt). Its original copyright and license notices are retained. PersonaWA is an independent project and is not affiliated with or endorsed by GOWA's upstream maintainers, WhatsApp, or Meta.
+
 ## Features
 
 - **Adaptive personality** — analyze writing style, slang, message length, multilingual habits and communication patterns; maintain versioned personality profiles.
@@ -198,6 +206,6 @@ GOWA is an unofficial WhatsApp Web client, not the official WhatsApp Business Pl
 ## Credits and licensing
 
 - **PersonaWA / Persona** — maintained by [Valentino Hariyanto](https://github.com/valentinohrynt).
-- **GOWA** — based on [go-whatsapp-web-multidevice](https://github.com/aldinokemal/go-whatsapp-web-multidevice) by Aldino Kemal, under its [MIT license](gowa/LICENCE.txt).
+- **GOWA** — third-party software originally created by [Aldino Kemal](https://github.com/aldinokemal) and maintained with upstream contributors. See the [original project](https://github.com/aldinokemal/go-whatsapp-web-multidevice) and its [MIT license](gowa/LICENCE.txt).
 
 The GOWA license applies to that component. No separate license for the Persona application is declared in this repository.
